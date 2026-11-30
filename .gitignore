@@ -3,3 +3,11 @@ __pycache__/
 certs/
 .run/
 .DS_Store
+
+# 本地长期记忆数据库（源码、迁移脚本和测试仍然纳入版本管理）
+data/memory/*.db
+data/memory/*.db-journal
+data/memory/*.db-wal
+data/memory/*.db-shm
+data/memory/*.sqlite
+data/memory/*.sqlite3
