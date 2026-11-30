@@ -212,17 +212,6 @@ def update_memory_strength(memory, current_strength):
     new_memory["strength_at_last_reinforcement"] = reinforce_memory_strength(current_strength, new_memory["importance"])
     return new_memory
 
-memory = {
-    "importance": 0.7,
-    "reinforcement_count": 1,
-    "strength_at_last_reinforcement": 0.35
-}
-
-new_memory = update_memory_strength(memory, 0.35)
-
-print(memory["strength_at_last_reinforcement"])
-print(new_memory["strength_at_last_reinforcement"])
-
 # 更新最近强化时间
 def update_memory_reinforcement_time(memory, reinforcement_time):
     new_memory = memory.copy()
@@ -232,18 +221,46 @@ def update_memory_reinforcement_time(memory, reinforcement_time):
     new_memory["last_reinforced_at"] = reinforcement_time.isoformat()
     return new_memory
 
-memory = {
-    "importance": 0.7,
-    "last_reinforced_at": "2026-11-01T00:00:00+00:00"
-}
+def reinforce_memory(memory, current_time):
+    if not check_memory_time(current_time):
+        raise ValueError("Invalid current_time")
+    if memory["last_reinforced_at"] is not None:
+        last_reinforced_at = get_last_reinforced_time(memory)
+        if current_time < last_reinforced_at:
+            raise ValueError("current_time must be greater than or equal to last_reinforced_at")
+    current_strength =  get_memory_current_strength(memory, current_time)
+    new_memory = update_memory_strength(memory, current_strength)
+    new_memory = increase_reinforcement_count(new_memory)
+    new_memory = update_memory_reinforcement_time(new_memory, current_time)
+    return new_memory
 
-reinforcement_time = datetime(
-    2026, 11, 16, tzinfo=timezone.utc
-)
+def initialize_memory_state(memory):
+    new_memory = memory.copy()
+    new_memory["reinforcement_count"] = 0
+    new_memory["confirmed_core"] = False
+    new_memory["strength_at_last_reinforcement"] = new_memory["importance"]
+    new_memory["last_reinforced_at"] = new_memory["created_at"]
+    return new_memory
 
-new_memory = update_memory_reinforcement_time(
-    memory, reinforcement_time
-)
+if __name__ == "__main__":
+    memory = {
+        "importance": 0.7,
+        "created_at": "2026-11-01T00:00:00+00:00"
+    }
 
-print(memory["last_reinforced_at"])
-print(new_memory["last_reinforced_at"])
+    memory = initialize_memory_state(memory)
+
+    current_time = datetime(
+        2026, 11, 16, tzinfo=timezone.utc
+    )
+
+    print("初始化后的记忆：", memory)
+
+    print(
+        "15天后的记忆强度：",
+        get_memory_current_strength(memory, current_time)
+    )
+
+    new_memory = reinforce_memory(memory, current_time)
+
+    print("强化后的记忆：", new_memory)
