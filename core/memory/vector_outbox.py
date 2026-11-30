@@ -38,6 +38,10 @@ OUTBOX_STATUSES = frozenset({
     OUTBOX_STATUS_FAILED,
 })
 
+SYNC_STATE_PRESENT = "present"
+SYNC_STATE_ABSENT = "absent"
+SYNC_STATES = frozenset({SYNC_STATE_PRESENT, SYNC_STATE_ABSENT})
+
 # Fields that can affect retrieval filtering or ranking without changing the
 # embedding text.  Reinforcements are intentionally absent: current strength is
 # time-dependent and should be read from SQLite at ranking time.
@@ -81,6 +85,16 @@ class RetryableSyncError(VectorSyncError):
 
 class PermanentSyncError(VectorSyncError):
     """A failure that will not be fixed by retrying."""
+
+    retryable = False
+
+
+class VectorPointMissingError(VectorSyncError):
+    """Optional adapter signal that ``update_payload`` found no point.
+
+    The worker treats this as a cue to perform a full ``upsert`` instead of
+    silently completing an update that changed no vector.
+    """
 
     retryable = False
 
@@ -384,6 +398,48 @@ OUTBOX_MIGRATION_STATEMENTS: tuple[str, ...] = (
 )
 
 
+# Schema v3 adds durable per-memory synchronisation locks and a small index
+# state table.  Upgrading from v2 only creates these tables; all memories and
+# outbox events are left untouched.
+SYNC_CONTROL_MIGRATION_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS memory_vector_sync_locks (
+        memory_id INTEGER PRIMARY KEY,
+        owner_id TEXT NOT NULL
+            CHECK (length(trim(owner_id)) > 0),
+        holder_id TEXT NOT NULL
+            CHECK (length(trim(holder_id)) > 0),
+        holder_token TEXT NOT NULL
+            CHECK (length(trim(holder_token)) > 0),
+        acquired_at TEXT NOT NULL,
+        heartbeat_at TEXT NOT NULL,
+        lease_expires_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_sync_locks_lease
+        ON memory_vector_sync_locks (lease_expires_at, memory_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS memory_vector_sync_state (
+        memory_id INTEGER PRIMARY KEY,
+        owner_id TEXT NOT NULL
+            CHECK (length(trim(owner_id)) > 0),
+        index_state TEXT NOT NULL
+            CHECK (index_state IN ('present', 'absent')),
+        indexed_content_version INTEGER
+            CHECK (indexed_content_version IS NULL OR indexed_content_version >= 1),
+        last_event_id INTEGER,
+        updated_at TEXT NOT NULL,
+        CHECK (
+            (index_state = 'present' AND indexed_content_version IS NOT NULL)
+            OR (index_state = 'absent' AND indexed_content_version IS NULL)
+        )
+    )
+    """,
+)
+
+
 __all__ = [
     "OUTBOX_MIGRATION_STATEMENTS",
     "OUTBOX_OPERATIONS",
@@ -401,7 +457,12 @@ __all__ = [
     "PermanentSyncError",
     "RETRIEVAL_PAYLOAD_FIELDS",
     "RetryableSyncError",
+    "SYNC_CONTROL_MIGRATION_STATEMENTS",
+    "SYNC_STATES",
+    "SYNC_STATE_ABSENT",
+    "SYNC_STATE_PRESENT",
     "VectorIndexAdapter",
+    "VectorPointMissingError",
     "VectorSyncError",
     "enqueue_vector_event",
     "format_utc_datetime",

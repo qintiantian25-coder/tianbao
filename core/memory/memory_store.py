@@ -18,6 +18,8 @@ Design notes
 * All SQL values are passed as parameters; table and column names are static.
 * Schema v2 adds ``memory_vector_outbox`` so every memory mutation queues
   durable vector-index work in the same SQLite transaction.
+* Schema v3 adds durable per-memory sync locks and vector-index state used by
+  the outbox worker to serialise adapters without holding a DB transaction.
 """
 
 from __future__ import annotations
@@ -35,22 +37,28 @@ from . import forgetting, memory_types
 from .vector_outbox import (
     OUTBOX_MIGRATION_STATEMENTS,
     OUTBOX_OPERATION_DELETE,
+    SYNC_CONTROL_MIGRATION_STATEMENTS,
     enqueue_vector_event,
     plan_memory_event,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "memory" / "tianbao_memory.db"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MAX_LIST_LIMIT = 500
 
 
 def _required_schema_tables() -> tuple[str, ...]:
-    # Resolve dynamically so tests can temporarily build a real v1 database
-    # by patching SCHEMA_VERSION without requiring the v2 table.
+    # Resolve dynamically so tests can temporarily build an older schema
+    # version by patching SCHEMA_VERSION.
+    required = ["memories"]
     if SCHEMA_VERSION >= 2:
-        return ("memories", "memory_vector_outbox")
-    return ("memories",)
+        required.append("memory_vector_outbox")
+    if SCHEMA_VERSION >= 3:
+        required.extend(
+            ("memory_vector_sync_locks", "memory_vector_sync_state")
+        )
+    return tuple(required)
 
 
 ALLOWED_SCOPES = frozenset({"private", "shared"})
@@ -343,6 +351,7 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
         """,
     ),
     2: OUTBOX_MIGRATION_STATEMENTS,
+    3: SYNC_CONTROL_MIGRATION_STATEMENTS,
 }
 
 

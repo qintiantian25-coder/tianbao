@@ -1,6 +1,7 @@
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -28,9 +29,12 @@ from core.memory.vector_outbox import (
     OUTBOX_STATUS_FAILED,
     OUTBOX_STATUS_PENDING,
     OUTBOX_STATUS_PROCESSING,
+    SYNC_STATE_ABSENT,
+    SYNC_STATE_PRESENT,
     OutboxEvent,
     PermanentSyncError,
     RetryableSyncError,
+    VectorPointMissingError,
     format_utc_datetime,
 )
 
@@ -47,37 +51,39 @@ class FakeClock:
 
 
 class FakeVectorAdapter:
-    """In-memory stand-in for a future Qdrant adapter."""
+    """Thread-safe in-memory stand-in for a future Qdrant adapter."""
 
     def __init__(self):
         self.calls = []
         self.state = {}
         self.errors = []
         self.on_call = None
+        self._lock = threading.Lock()
 
     def _invoke(self, operation, memory_id, memory=None):
-        self.calls.append({
-            "operation": operation,
-            "memory_id": memory_id,
-            "memory": dict(memory) if memory is not None else None,
-        })
-        if self.errors:
-            error = self.errors.pop(0)
-            if error is not None:
-                raise error
+        with self._lock:
+            self.calls.append({
+                "operation": operation,
+                "memory_id": memory_id,
+                "memory": dict(memory) if memory is not None else None,
+            })
+            error = self.errors.pop(0) if self.errors else None
+        if error is not None:
+            raise error
         if self.on_call is not None:
             self.on_call(operation, memory_id)
-        if operation == "upsert":
-            self.state[memory_id] = dict(memory)
-        elif operation == "update_payload":
-            if memory_id in self.state:
-                self.state[memory_id].update(memory)
-            else:
+        with self._lock:
+            if operation == "upsert":
                 self.state[memory_id] = dict(memory)
-        elif operation == "delete":
-            self.state.pop(memory_id, None)
-        else:
-            raise AssertionError(f"unexpected adapter operation: {operation}")
+            elif operation == "update_payload":
+                if memory_id in self.state:
+                    self.state[memory_id].update(memory)
+                else:
+                    self.state[memory_id] = dict(memory)
+            elif operation == "delete":
+                self.state.pop(memory_id, None)
+            else:
+                raise AssertionError(f"unexpected adapter operation: {operation}")
 
     def upsert(self, memory):
         self._invoke("upsert", memory["memory_id"], memory)
@@ -89,12 +95,47 @@ class FakeVectorAdapter:
         self._invoke("delete", memory_id)
 
     def count(self, operation=None):
-        if operation is None:
-            return len(self.calls)
-        return sum(call["operation"] == operation for call in self.calls)
+        with self._lock:
+            if operation is None:
+                return len(self.calls)
+            return sum(call["operation"] == operation for call in self.calls)
 
     def last_call(self):
-        return self.calls[-1] if self.calls else None
+        with self._lock:
+            return dict(self.calls[-1]) if self.calls else None
+
+
+class BlockingFirstUpsertAdapter(FakeVectorAdapter):
+    """Blocks before the first upsert's external write is applied."""
+
+    def __init__(self):
+        super().__init__()
+        self.upsert_started = threading.Event()
+        self.release_upsert = threading.Event()
+        self._block_lock = threading.Lock()
+        self._block_next = True
+
+    def upsert(self, memory):
+        with self._block_lock:
+            should_block = self._block_next
+            self._block_next = False
+        if should_block:
+            self.upsert_started.set()
+            if not self.release_upsert.wait(timeout=5):
+                raise RuntimeError("blocked adapter was not released")
+        super().upsert(memory)
+
+
+class BarrierUpsertAdapter(FakeVectorAdapter):
+    """Requires two different-memory upserts to be in flight together."""
+
+    def __init__(self, parties=2):
+        super().__init__()
+        self.barrier = threading.Barrier(parties)
+
+    def upsert(self, memory):
+        self.barrier.wait(timeout=5)
+        super().upsert(memory)
 
 
 class MemoryVectorOutboxTests(unittest.TestCase):
@@ -113,7 +154,14 @@ class MemoryVectorOutboxTests(unittest.TestCase):
         self.adapter = FakeVectorAdapter()
         self.worker = self.make_worker("worker-a", self.adapter)
 
-    def make_worker(self, worker_id, adapter, **overrides):
+    def make_worker(
+        self,
+        worker_id,
+        adapter,
+        *,
+        store=None,
+        **overrides,
+    ):
         options = {
             "worker_id": worker_id,
             "batch_size": 10,
@@ -124,7 +172,12 @@ class MemoryVectorOutboxTests(unittest.TestCase):
             "now_fn": self.clock,
         }
         options.update(overrides)
-        return VectorOutboxWorker(self.store, adapter, **options)
+        return VectorOutboxWorker(store or self.store, adapter, **options)
+
+    def new_store(self):
+        store = MemoryStore(self.db_path)
+        self.addCleanup(store.close)
+        return store
 
     def next_source(self):
         self._source_counter += 1
@@ -174,8 +227,57 @@ class MemoryVectorOutboxTests(unittest.TestCase):
         with sqlite3.connect(self.db_path) as conn:
             return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
 
-    # 1. schema v1 -> v2, no data loss, historical active memories backfilled
-    def test_01_schema_v1_upgrades_to_v2_and_backfills(self):
+    def fetch_sync_state(self, memory_id):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT * FROM memory_vector_sync_state WHERE memory_id = ?",
+                (memory_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def fetch_memory_lock(self, memory_id):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT * FROM memory_vector_sync_locks WHERE memory_id = ?",
+                (memory_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def wait_for(self, event, timeout=2):
+        self.assertTrue(event.wait(timeout), "timed out waiting for test event")
+
+    def start_worker(self, worker, result, errors, limit=None):
+        thread = threading.Thread(
+            target=lambda: self._capture_worker(
+                worker, result, errors, limit
+            ),
+            daemon=True,
+        )
+        thread.start()
+        return thread
+
+    def start_claimed_event(self, worker, event, result, errors):
+        def target():
+            try:
+                result["outcome"] = worker.process_claimed_event(event)
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+        return thread
+
+    @staticmethod
+    def _capture_worker(worker, result, errors, limit=None):
+        try:
+            result.update(worker.run_once(limit=limit).as_dict())
+        except BaseException as exc:
+            errors.append(exc)
+
+    # 1. schema v1 -> latest, no data loss, historical active memories backfilled
+    def test_01_schema_v1_upgrades_to_latest_and_backfills(self):
         v1_path = Path(self.temp_dir.name) / "legacy_v1.db"
         with patch.object(memory_store_module, "SCHEMA_VERSION", 1):
             legacy = MemoryStore(v1_path)
@@ -265,8 +367,28 @@ class MemoryVectorOutboxTests(unittest.TestCase):
                     "SELECT content FROM memories"
                 ).fetchall()
             }
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
             self.assertEqual(statuses, {"active", "archived"})
             self.assertEqual(contents, {"历史有效记忆", "历史归档记忆"})
+            self.assertIn("memory_vector_sync_locks", tables)
+            self.assertIn("memory_vector_sync_state", tables)
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM memory_vector_sync_locks"
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM memory_vector_sync_state"
+                ).fetchone()[0],
+                0,
+            )
 
         events = self.fetch_events(db_path=v1_path)
         self.assertEqual(len(events), 1)
@@ -285,8 +407,8 @@ class MemoryVectorOutboxTests(unittest.TestCase):
             datetime.fromisoformat(event["next_retry_at"]).tzinfo
         )
 
-    # 2. new DB initializes directly to v2; future schema is rejected
-    def test_02_new_database_is_v2_and_future_version_rejected(self):
+    # 2. new DB initializes directly to the latest schema; future schema is rejected
+    def test_02_new_database_is_latest_and_future_version_rejected(self):
         with sqlite3.connect(self.db_path) as conn:
             self.assertEqual(
                 conn.execute("PRAGMA user_version").fetchone()[0],
@@ -305,8 +427,12 @@ class MemoryVectorOutboxTests(unittest.TestCase):
                 ).fetchall()
             }
         self.assertIn("memory_vector_outbox", tables)
+        self.assertIn("memory_vector_sync_locks", tables)
+        self.assertIn("memory_vector_sync_state", tables)
         self.assertNotIn("content", columns)
         self.assertEqual(self.fetch_events(), [])
+        self.assertEqual(self.count_rows("memory_vector_sync_locks"), 0)
+        self.assertEqual(self.count_rows("memory_vector_sync_state"), 0)
 
         future_path = Path(self.temp_dir.name) / "future.db"
         with sqlite3.connect(future_path) as conn:
@@ -314,12 +440,78 @@ class MemoryVectorOutboxTests(unittest.TestCase):
         with self.assertRaises(MemorySchemaError):
             MemoryStore(future_path)
 
-    def test_02b_v2_database_missing_required_table_is_rejected(self):
-        malformed_path = Path(self.temp_dir.name) / "malformed_v2.db"
+    def test_02b_latest_schema_missing_required_table_is_rejected(self):
+        malformed_path = Path(self.temp_dir.name) / "malformed_latest.db"
         with sqlite3.connect(malformed_path) as conn:
-            conn.execute("PRAGMA user_version = 2")
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         with self.assertRaises(MemorySchemaError):
             MemoryStore(malformed_path)
+
+    def test_02c_v2_upgrades_to_v3_without_losing_memory_or_events(self):
+        v2_path = Path(self.temp_dir.name) / "legacy_v2.db"
+        with patch.object(memory_store_module, "SCHEMA_VERSION", 2):
+            legacy = MemoryStore(v2_path)
+            memory = legacy.add_memory(
+                owner_id=self.owner_id,
+                type="preference",
+                content="v2 中已有的记忆",
+                source_message_id="legacy_v2_source",
+                importance=0.7,
+            )
+            legacy.close()
+
+        with sqlite3.connect(v2_path) as conn:
+            self.assertEqual(
+                conn.execute("PRAGMA user_version").fetchone()[0], 2
+            )
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            self.assertNotIn("memory_vector_sync_locks", tables)
+            self.assertNotIn("memory_vector_sync_state", tables)
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0], 1
+            )
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM memory_vector_outbox"
+                ).fetchone()[0],
+                1,
+            )
+
+        upgraded = MemoryStore(v2_path)
+        self.addCleanup(upgraded.close)
+        with sqlite3.connect(v2_path) as conn:
+            self.assertEqual(
+                conn.execute("PRAGMA user_version").fetchone()[0],
+                SCHEMA_VERSION,
+            )
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            self.assertIn("memory_vector_sync_locks", tables)
+            self.assertIn("memory_vector_sync_state", tables)
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0], 1
+            )
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM memory_vector_outbox"
+                ).fetchone()[0],
+                1,
+            )
+
+        loaded = upgraded.get_memory(memory["memory_id"], self.owner_id)
+        self.assertEqual(loaded["content"], "v2 中已有的记忆")
+        events = self.fetch_events(db_path=v2_path)
+        self.assertEqual(events[0]["status"], OUTBOX_STATUS_PENDING)
+        self.assertEqual(events[0]["operation"], OUTBOX_OPERATION_UPSERT)
 
     # 3. insert and event are both committed
     def test_03_add_memory_writes_atomic_upsert_event(self):
@@ -512,6 +704,9 @@ class MemoryVectorOutboxTests(unittest.TestCase):
             )["status"],
             "archived",
         )
+        sync_state = self.fetch_sync_state(memory["memory_id"])
+        self.assertEqual(sync_state["index_state"], SYNC_STATE_ABSENT)
+        self.assertEqual(sync_state["owner_id"], self.owner_id)
 
     # 9. hard deletion keeps a usable delete event
     def test_09_hard_delete_keeps_delete_event_and_worker_deletes(self):
@@ -538,6 +733,9 @@ class MemoryVectorOutboxTests(unittest.TestCase):
             self.fetch_one_event(delete_event["event_id"])["status"],
             OUTBOX_STATUS_COMPLETED,
         )
+        sync_state = self.fetch_sync_state(memory["memory_id"])
+        self.assertEqual(sync_state["index_state"], SYNC_STATE_ABSENT)
+        self.assertEqual(sync_state["owner_id"], self.owner_id)
 
     # 10. pending event survives close/reopen
     def test_10_pending_event_survives_reconnect(self):
@@ -1033,6 +1231,542 @@ class MemoryVectorOutboxTests(unittest.TestCase):
         self.assertEqual(
             len(self.fetch_events(status=OUTBOX_STATUS_COMPLETED)), 3
         )
+
+
+    # 21. deterministic old-write/new-write race across two Workers
+    def test_21_blocked_old_write_cannot_overwrite_new_content(self):
+        memory = self.add_memory(content="版本一")
+        store_a = self.new_store()
+        store_b = self.new_store()
+        adapter = BlockingFirstUpsertAdapter()
+        self.addCleanup(adapter.release_upsert.set)
+        worker_a = self.make_worker(
+            "old-writer",
+            adapter,
+            store=store_a,
+            heartbeat_enabled=False,
+            lease_seconds=60,
+        )
+        worker_b = self.make_worker(
+            "new-writer",
+            adapter,
+            store=store_b,
+            heartbeat_enabled=False,
+            lease_seconds=60,
+        )
+
+        result_a = {}
+        errors_a = []
+        thread_a = self.start_worker(worker_a, result_a, errors_a)
+        self.wait_for(adapter.upsert_started)
+
+        updated = self.store.update_memory(
+            memory["memory_id"], self.owner_id, content="版本二"
+        )
+        self.assertEqual(updated["content_version"], 2)
+
+        # Worker B cannot process while A owns the per-memory lock.
+        result_b_blocked = worker_b.run_once()
+        self.assertEqual(result_b_blocked.claimed, 0)
+        self.assertEqual(adapter.count(), 0)
+        self.assertEqual(adapter.state, {})
+        pending_update = self.fetch_events(
+            memory_id=memory["memory_id"], status=OUTBOX_STATUS_PENDING
+        )
+        self.assertEqual(len(pending_update), 1)
+
+        adapter.release_upsert.set()
+        thread_a.join(timeout=5)
+        self.assertFalse(thread_a.is_alive())
+        self.assertEqual(errors_a, [])
+        self.assertEqual(result_a["completed"], 1)
+
+        self.assertEqual(
+            adapter.state[memory["memory_id"]]["content"], "版本一"
+        )
+
+        result_b = worker_b.run_once()
+        self.assertEqual(result_b.completed, 1)
+        self.assertEqual(
+            adapter.state[memory["memory_id"]]["content"], "版本二"
+        )
+        self.assertEqual(
+            adapter.state[memory["memory_id"]]["content_version"], 2
+        )
+        self.assertEqual(
+            adapter.state[memory["memory_id"]]["owner_id"], self.owner_id
+        )
+        self.assertEqual(
+            len(
+                self.fetch_events(
+                    memory_id=memory["memory_id"],
+                    status=OUTBOX_STATUS_COMPLETED,
+                )
+            ),
+            2,
+        )
+        sync_state = self.fetch_sync_state(memory["memory_id"])
+        self.assertEqual(sync_state["index_state"], SYNC_STATE_PRESENT)
+        self.assertEqual(sync_state["indexed_content_version"], 2)
+        self.assertIsNone(self.fetch_memory_lock(memory["memory_id"]))
+
+    # 22. same memory multiple events end at SQLite's latest state
+    def test_22_same_memory_multiple_events_converge(self):
+        memory = self.add_memory(content="第一版")
+        self.store.update_memory(
+            memory["memory_id"], self.owner_id, scope="shared"
+        )
+        self.store.update_memory(
+            memory["memory_id"], self.owner_id, content="第二版"
+        )
+
+        result = self.worker.run_until_idle(max_batches=10)
+
+        self.assertEqual(result.claimed, 3)
+        self.assertEqual(result.completed, 3)
+        events = self.fetch_events(memory_id=memory["memory_id"])
+        self.assertEqual(
+            [event["operation"] for event in events],
+            [
+                OUTBOX_OPERATION_UPSERT,
+                OUTBOX_OPERATION_UPDATE_PAYLOAD,
+                OUTBOX_OPERATION_UPSERT,
+            ],
+        )
+        self.assertTrue(
+            all(
+                event["status"] == OUTBOX_STATUS_COMPLETED
+                for event in events
+            )
+        )
+        index_memory = self.adapter.state[memory["memory_id"]]
+        self.assertEqual(index_memory["content"], "第二版")
+        self.assertEqual(index_memory["content_version"], 2)
+        self.assertEqual(index_memory["owner_id"], self.owner_id)
+        self.assertEqual(index_memory["scope"], "shared")
+        self.assertEqual(
+            self.fetch_sync_state(memory["memory_id"])["index_state"],
+            SYNC_STATE_PRESENT,
+        )
+        self.assertIsNone(self.fetch_memory_lock(memory["memory_id"]))
+
+    # 23. different memory ids still run in parallel
+    def test_23_different_memory_ids_process_in_parallel(self):
+        first = self.add_memory(content="并行一")
+        second = self.add_memory(content="并行二")
+        store_a = self.new_store()
+        store_b = self.new_store()
+        adapter = BarrierUpsertAdapter(parties=2)
+        worker_a = self.make_worker(
+            "parallel-a",
+            adapter,
+            store=store_a,
+            heartbeat_enabled=False,
+            lease_seconds=60,
+        )
+        worker_b = self.make_worker(
+            "parallel-b",
+            adapter,
+            store=store_b,
+            heartbeat_enabled=False,
+            lease_seconds=60,
+        )
+
+        result_a = {}
+        result_b = {}
+        errors_a = []
+        errors_b = []
+        thread_a = self.start_worker(
+            worker_a, result_a, errors_a, limit=1
+        )
+        thread_b = self.start_worker(
+            worker_b, result_b, errors_b, limit=1
+        )
+        thread_a.join(timeout=5)
+        thread_b.join(timeout=5)
+
+        self.assertFalse(thread_a.is_alive())
+        self.assertFalse(thread_b.is_alive())
+        self.assertEqual(errors_a, [])
+        self.assertEqual(errors_b, [])
+        self.assertEqual(result_a["completed"], 1)
+        self.assertEqual(result_b["completed"], 1)
+        self.assertIn(first["memory_id"], adapter.state)
+        self.assertIn(second["memory_id"], adapter.state)
+        self.assertEqual(
+            len(
+                self.fetch_events(status=OUTBOX_STATUS_COMPLETED)
+            ),
+            2,
+        )
+
+    # 24. delayed archive/delete event must not remove a restored memory
+    def test_24_delayed_delete_does_not_remove_restored_memory(self):
+        memory = self.add_memory(content="归档后恢复")
+        self.worker.run_once()
+        self.assertIn(memory["memory_id"], self.adapter.state)
+
+        self.store.archive_memory(memory["memory_id"], self.owner_id)
+        self.store.update_memory(
+            memory["memory_id"], self.owner_id, status="active"
+        )
+        claimed = self.worker.claim_batch(limit=10)
+        self.assertEqual(len(claimed), 2)
+
+        restore_event = next(
+            event
+            for event in claimed
+            if event.operation == OUTBOX_OPERATION_UPSERT
+        )
+        delete_event = next(
+            event
+            for event in claimed
+            if event.operation == OUTBOX_OPERATION_DELETE
+        )
+
+        # Restore first, then execute the older delete afterwards.
+        self.assertEqual(
+            self.worker.process_claimed_event(restore_event), "completed"
+        )
+        self.assertEqual(
+            self.worker.process_claimed_event(delete_event), "completed"
+        )
+
+        self.assertEqual(self.adapter.count("delete"), 0)
+        indexed = self.adapter.state[memory["memory_id"]]
+        self.assertEqual(indexed["content"], "归档后恢复")
+        self.assertEqual(indexed["status"], "active")
+        self.assertEqual(indexed["owner_id"], self.owner_id)
+        self.assertEqual(
+            self.store.get_memory(
+                memory["memory_id"], self.owner_id
+            )["status"],
+            "active",
+        )
+
+    # 25. expired memory lock + blocked old Worker => later repair
+    def test_25_expired_lock_old_writer_is_repaired(self):
+        memory = self.add_memory(content="旧版本")
+        store_a = self.new_store()
+        store_b = self.new_store()
+        adapter = BlockingFirstUpsertAdapter()
+        self.addCleanup(adapter.release_upsert.set)
+        worker_a = self.make_worker(
+            "expired-a",
+            adapter,
+            store=store_a,
+            heartbeat_enabled=False,
+            lease_seconds=5,
+            max_attempts=5,
+            lock_retry_delay_seconds=0.1,
+        )
+        worker_b = self.make_worker(
+            "expired-b",
+            adapter,
+            store=store_b,
+            heartbeat_enabled=False,
+            lease_seconds=5,
+            max_attempts=5,
+            lock_retry_delay_seconds=0.1,
+        )
+
+        result_a = {}
+        errors_a = []
+        thread_a = self.start_worker(worker_a, result_a, errors_a)
+        self.wait_for(adapter.upsert_started)
+
+        self.store.update_memory(
+            memory["memory_id"], self.owner_id, content="新版本"
+        )
+        self.clock.advance(6)
+
+        # B recovers the expired event/lock and writes the latest content.
+        result_b = worker_b.run_once(limit=1)
+        self.assertEqual(result_b.completed, 1)
+        self.assertEqual(
+            adapter.state[memory["memory_id"]]["content"], "新版本"
+        )
+
+        adapter.release_upsert.set()
+        thread_a.join(timeout=5)
+        self.assertFalse(thread_a.is_alive())
+        self.assertEqual(errors_a, [])
+        self.assertEqual(result_a["repair_scheduled"], 1)
+
+        # A's late external write is stale, but A must not mark it completed;
+        # it must leave a repair event and invalidate cached index state.
+        self.assertEqual(
+            adapter.state[memory["memory_id"]]["content"], "旧版本"
+        )
+        event_a = self.fetch_events(memory_id=memory["memory_id"])[0]
+        self.assertEqual(event_a["status"], OUTBOX_STATUS_COMPLETED)
+        repair_events = self.fetch_events(
+            memory_id=memory["memory_id"], status=OUTBOX_STATUS_PENDING
+        )
+        self.assertTrue(
+            any(
+                event["operation"] == OUTBOX_OPERATION_UPSERT
+                for event in repair_events
+            )
+        )
+        self.assertEqual(
+            self.fetch_sync_state(memory["memory_id"])["index_state"],
+            SYNC_STATE_ABSENT,
+        )
+
+        repair_result = worker_b.run_until_idle(max_batches=10)
+        self.assertGreaterEqual(repair_result.completed, 2)
+        self.assertEqual(
+            adapter.state[memory["memory_id"]]["content"], "新版本"
+        )
+        self.assertEqual(
+            adapter.state[memory["memory_id"]]["content_version"], 2
+        )
+        sync_state = self.fetch_sync_state(memory["memory_id"])
+        self.assertEqual(sync_state["index_state"], SYNC_STATE_PRESENT)
+        self.assertEqual(sync_state["indexed_content_version"], 2)
+        self.assertEqual(
+            len(
+                self.fetch_events(
+                    memory_id=memory["memory_id"],
+                    status=OUTBOX_STATUS_COMPLETED,
+                )
+            ),
+            len(self.fetch_events(memory_id=memory["memory_id"])),
+        )
+        self.assertIsNone(self.fetch_memory_lock(memory["memory_id"]))
+
+    # 26. simulated crash leaves expired event+lock; another Worker recovers
+    def test_26_crashed_worker_lock_and_event_are_recovered(self):
+        memory = self.add_memory(content="崩溃恢复")
+        claimed = self.worker.claim_batch(limit=1)
+        self.assertEqual(len(claimed), 1)
+        event = claimed[0]
+
+        now_text = format_utc_datetime(self.clock.value)
+        lease_text = format_utc_datetime(
+            self.clock.value + timedelta(seconds=5)
+        )
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO memory_vector_sync_locks (
+                    memory_id, owner_id, holder_id, holder_token,
+                    acquired_at, heartbeat_at, lease_expires_at
+                ) VALUES (?, ?, 'crashed-worker', 'crashed-token', ?, ?, ?)
+                """,
+                (
+                    memory["memory_id"],
+                    self.owner_id,
+                    now_text,
+                    now_text,
+                    lease_text,
+                ),
+            )
+
+        self.clock.advance(61)
+        store_b = self.new_store()
+        adapter_b = FakeVectorAdapter()
+        worker_b = self.make_worker(
+            "recovery-worker",
+            adapter_b,
+            store=store_b,
+            heartbeat_enabled=False,
+            lease_seconds=60,
+            max_attempts=5,
+        )
+
+        result = worker_b.run_once(limit=1)
+
+        self.assertEqual(result.completed, 1)
+        recovered = self.fetch_one_event(event.event_id)
+        self.assertEqual(recovered["status"], OUTBOX_STATUS_COMPLETED)
+        self.assertEqual(recovered["attempts"], 2)
+        self.assertIsNone(self.fetch_memory_lock(memory["memory_id"]))
+        self.assertEqual(
+            self.fetch_sync_state(memory["memory_id"])["index_state"],
+            SYNC_STATE_PRESENT,
+        )
+        self.assertEqual(
+            adapter_b.state[memory["memory_id"]]["content"], "崩溃恢复"
+        )
+
+    # 27. update_payload cannot silently run before vector creation
+    def test_27_update_payload_before_upsert_falls_back_to_upsert(self):
+        memory = self.add_memory(content="创建任务尚未执行")
+        self.store.update_memory(
+            memory["memory_id"], self.owner_id, scope="shared"
+        )
+        events = self.fetch_events(memory_id=memory["memory_id"])
+        self.assertEqual(
+            [event["operation"] for event in events],
+            [OUTBOX_OPERATION_UPSERT, OUTBOX_OPERATION_UPDATE_PAYLOAD],
+        )
+
+        future = format_utc_datetime(
+            self.clock.value + timedelta(seconds=100)
+        )
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE memory_vector_outbox SET next_retry_at = ? "
+                "WHERE event_id = ?",
+                (future, events[0]["event_id"]),
+            )
+
+        result = self.worker.run_once(limit=10)
+
+        self.assertEqual(result.completed, 1)
+        self.assertEqual(self.adapter.count("upsert"), 1)
+        self.assertIn(memory["memory_id"], self.adapter.state)
+        self.assertEqual(
+            self.fetch_one_event(events[1]["event_id"])["status"],
+            OUTBOX_STATUS_COMPLETED,
+        )
+        self.assertEqual(
+            self.fetch_one_event(events[0]["event_id"])["status"],
+            OUTBOX_STATUS_PENDING,
+        )
+        self.assertEqual(
+            self.fetch_sync_state(memory["memory_id"])["index_state"],
+            SYNC_STATE_PRESENT,
+        )
+
+        self.clock.advance(101)
+        result = self.worker.run_once(limit=10)
+        self.assertEqual(result.completed, 1)
+        self.assertEqual(
+            self.fetch_one_event(events[0]["event_id"])["status"],
+            OUTBOX_STATUS_COMPLETED,
+        )
+        self.assertEqual(
+            self.adapter.state[memory["memory_id"]]["scope"], "shared"
+        )
+
+    def test_27b_missing_point_on_update_payload_falls_back_to_upsert(self):
+        memory = self.add_memory(content="回退创建向量")
+        self.worker.run_once()
+        self.assertEqual(self.adapter.count("upsert"), 1)
+
+        self.store.update_memory(
+            memory["memory_id"], self.owner_id, status="active"
+        )
+        self.adapter.errors = [VectorPointMissingError("missing point")]
+
+        result = self.worker.run_once()
+
+        self.assertEqual(result.completed, 1)
+        self.assertEqual(self.adapter.count("update_payload"), 1)
+        self.assertEqual(self.adapter.count("upsert"), 2)
+        self.assertIn(memory["memory_id"], self.adapter.state)
+        self.assertEqual(
+            self.adapter.state[memory["memory_id"]]["status"], "active"
+        )
+
+    # 28. same-memory lock busy is deferred and retried without duplicate work
+    def test_28_same_memory_lock_busy_is_deferred_then_retried(self):
+        memory = self.add_memory(content="版本一")
+        self.store.update_memory(
+            memory["memory_id"], self.owner_id, content="版本二"
+        )
+        store_a = self.new_store()
+        store_b = self.new_store()
+        adapter = BlockingFirstUpsertAdapter()
+        self.addCleanup(adapter.release_upsert.set)
+        worker_a = self.make_worker(
+            "busy-a",
+            adapter,
+            store=store_a,
+            heartbeat_enabled=False,
+            lease_seconds=60,
+            lock_retry_delay_seconds=0.1,
+        )
+        worker_b = self.make_worker(
+            "busy-b",
+            adapter,
+            store=store_b,
+            heartbeat_enabled=False,
+            lease_seconds=60,
+            lock_retry_delay_seconds=0.1,
+        )
+
+        claimed_a = worker_a.claim_batch(limit=1)
+        claimed_b = worker_b.claim_batch(limit=1)
+        self.assertEqual(len(claimed_a), 1)
+        self.assertEqual(len(claimed_b), 1)
+        self.assertNotEqual(
+            claimed_a[0].event_id, claimed_b[0].event_id
+        )
+
+        result_a = {}
+        errors_a = []
+        thread_a = self.start_claimed_event(
+            worker_a, claimed_a[0], result_a, errors_a
+        )
+        self.wait_for(adapter.upsert_started)
+
+        outcome_b = worker_b.process_claimed_event(claimed_b[0])
+        self.assertEqual(outcome_b, "deferred")
+        deferred_event = self.fetch_one_event(claimed_b[0].event_id)
+        self.assertEqual(deferred_event["status"], OUTBOX_STATUS_PENDING)
+        self.assertEqual(deferred_event["attempts"], 0)
+        self.assertIsNone(deferred_event["claim_token"])
+
+        adapter.release_upsert.set()
+        thread_a.join(timeout=5)
+        self.assertFalse(thread_a.is_alive())
+        self.assertEqual(errors_a, [])
+        self.assertEqual(result_a["outcome"], "completed")
+
+        self.clock.advance(0.2)
+        result_b = worker_b.run_once(limit=1)
+        self.assertEqual(result_b.completed, 1)
+        self.assertEqual(
+            adapter.state[memory["memory_id"]]["content"], "版本二"
+        )
+        self.assertEqual(
+            len(
+                self.fetch_events(
+                    memory_id=memory["memory_id"],
+                    status=OUTBOX_STATUS_COMPLETED,
+                )
+            ),
+            2,
+        )
+        self.assertIsNone(self.fetch_memory_lock(memory["memory_id"]))
+
+
+    # 29. heartbeat renewal extends both the memory lock and event claim
+    def test_29_heartbeat_renewal_extends_lock_and_claim(self):
+        memory = self.add_memory(content="心跳测试")
+        claimed = self.worker.claim_batch(limit=1)
+        event = claimed[0]
+        lock = self.worker._try_acquire_memory_lock(event)
+        self.assertIsNotNone(lock)
+
+        initial_lock = self.fetch_memory_lock(memory["memory_id"])
+        initial_event = self.fetch_one_event(event.event_id)
+        self.clock.advance(30)
+
+        self.assertTrue(self.worker._renew_lock_and_claim(lock))
+
+        renewed_lock = self.fetch_memory_lock(memory["memory_id"])
+        renewed_event = self.fetch_one_event(event.event_id)
+        self.assertGreater(
+            renewed_lock["lease_expires_at"],
+            initial_lock["lease_expires_at"],
+        )
+        self.assertGreater(
+            renewed_lock["heartbeat_at"], initial_lock["heartbeat_at"]
+        )
+        self.assertEqual(
+            renewed_lock["holder_token"], lock.holder_token
+        )
+        self.assertEqual(
+            renewed_event["lease_expires_at"],
+            renewed_lock["lease_expires_at"],
+        )
+        self.assertTrue(self.worker._release_memory_lock(lock))
+        self.assertIsNone(self.fetch_memory_lock(memory["memory_id"]))
 
 
 if __name__ == "__main__":
