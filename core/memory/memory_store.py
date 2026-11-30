@@ -16,6 +16,8 @@ Design notes
   a shared-memory authorization model exists, every read/write remains scoped
   by the authenticated ``owner_id`` supplied by the caller.
 * All SQL values are passed as parameters; table and column names are static.
+* Schema v2 adds ``memory_vector_outbox`` so every memory mutation queues
+  durable vector-index work in the same SQLite transaction.
 """
 
 from __future__ import annotations
@@ -30,11 +32,26 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional
 
 from . import forgetting, memory_types
+from .vector_outbox import (
+    OUTBOX_MIGRATION_STATEMENTS,
+    OUTBOX_OPERATION_DELETE,
+    enqueue_vector_event,
+    plan_memory_event,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "memory" / "tianbao_memory.db"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MAX_LIST_LIMIT = 500
+
+
+def _required_schema_tables() -> tuple[str, ...]:
+    # Resolve dynamically so tests can temporarily build a real v1 database
+    # by patching SCHEMA_VERSION without requiring the v2 table.
+    if SCHEMA_VERSION >= 2:
+        return ("memories", "memory_vector_outbox")
+    return ("memories",)
+
 
 ALLOWED_SCOPES = frozenset({"private", "shared"})
 ALLOWED_STATUSES = frozenset({"candidate", "active", "archived"})
@@ -325,6 +342,7 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
             ON memories (owner_id, last_reinforced_at)
         """,
     ),
+    2: OUTBOX_MIGRATION_STATEMENTS,
 }
 
 
@@ -392,6 +410,26 @@ class MemoryStore:
         self._conn = conn
         self._schema_ready = False
 
+    def _validate_schema_locked(self) -> None:
+        conn = self._conn
+        if conn is None:
+            raise MemoryStoreError("database connection is not open")
+
+        required = _required_schema_tables()
+        placeholders = ", ".join("?" for _ in required)
+        rows = conn.execute(
+            "SELECT name FROM sqlite_master "
+            f"WHERE type = 'table' AND name IN ({placeholders})",
+            required,
+        ).fetchall()
+        present = {row[0] for row in rows}
+        missing = [name for name in required if name not in present]
+        if missing:
+            raise MemorySchemaError(
+                "database schema is missing required table(s): "
+                + ", ".join(missing)
+            )
+
     def _initialize_schema_locked(self) -> None:
         conn = self._conn
         if conn is None:
@@ -403,6 +441,7 @@ class MemoryStore:
                 f"database schema v{version} is newer than supported v{SCHEMA_VERSION}"
             )
         if version == SCHEMA_VERSION:
+            self._validate_schema_locked()
             self._schema_ready = True
             return
 
@@ -423,6 +462,7 @@ class MemoryStore:
                 for statement in statements:
                     conn.execute(statement)
                 conn.execute(f"PRAGMA user_version = {target}")
+            self._validate_schema_locked()
             conn.commit()
         except BaseException:
             if conn.in_transaction:
@@ -479,6 +519,52 @@ class MemoryStore:
             if conn.in_transaction:
                 conn.rollback()
             raise
+
+    @contextmanager
+    def _infrastructure_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Trusted low-level transaction used by the outbox worker.
+
+        This is deliberately private: it bypasses per-owner memory CRUD and
+        must never be exposed as an application API.  Network/model calls must
+        happen after this context exits, never while the write lock is held.
+        """
+
+        with self._lock:
+            self._ensure_ready_locked()
+            with self._write_transaction() as conn:
+                yield conn
+
+    def _enqueue_event_locked(
+        self,
+        conn: sqlite3.Connection,
+        memory: Mapping[str, Any],
+        operation: str,
+        created_at: Any = None,
+    ) -> int:
+        return enqueue_vector_event(
+            conn,
+            memory_id=int(memory["memory_id"]),
+            owner_id=memory["owner_id"],
+            operation=operation,
+            content_version=int(memory["content_version"]),
+            created_at=created_at if created_at is not None else memory["updated_at"],
+        )
+
+    def _enqueue_transition_locked(
+        self,
+        conn: sqlite3.Connection,
+        before: Optional[Mapping[str, Any]],
+        after: Mapping[str, Any],
+    ) -> Optional[int]:
+        operation = plan_memory_event(before, after)
+        if operation is None:
+            return None
+        return self._enqueue_event_locked(
+            conn,
+            after,
+            operation,
+            created_at=after["updated_at"],
+        )
 
     # ------------------------------------------------------------------
     # Input preparation
@@ -687,7 +773,9 @@ class MemoryStore:
                         "SELECT * FROM memories WHERE memory_id = ?",
                         (cursor.lastrowid,),
                     ).fetchone()
-                    return _row_to_memory(row)
+                    memory = _row_to_memory(row)
+                    self._enqueue_transition_locked(conn, None, memory)
+                    return memory
         except MemoryStoreError:
             raise
         except sqlite3.IntegrityError as exc:
@@ -832,6 +920,7 @@ class MemoryStore:
                         raise MemoryNotFoundError(
                             "memory not found for this owner"
                         )
+                    before = _row_to_memory(row)
 
                     values = self._prepare_update(row, merged)
                     cursor = conn.execute(
@@ -881,7 +970,9 @@ class MemoryStore:
                         raise MemoryNotFoundError(
                             "memory not found for this owner"
                         )
-                    return _row_to_memory(updated)
+                    after = _row_to_memory(updated)
+                    self._enqueue_transition_locked(conn, before, after)
+                    return after
         except MemoryStoreError:
             raise
         except sqlite3.IntegrityError as exc:
@@ -936,6 +1027,7 @@ class MemoryStore:
                         raise MemoryNotFoundError(
                             "memory not found for this owner"
                         )
+                    before = _row_to_memory(row)
 
                     algorithm_memory = {
                         "importance": float(row["importance"]),
@@ -998,7 +1090,9 @@ class MemoryStore:
                         "WHERE memory_id = ? AND owner_id = ?",
                         (memory_id, owner_id),
                     ).fetchone()
-                    return _row_to_memory(updated)
+                    after = _row_to_memory(updated)
+                    self._enqueue_transition_locked(conn, before, after)
+                    return after
         except MemoryStoreError:
             raise
         except sqlite3.Error as exc:
@@ -1022,6 +1116,7 @@ class MemoryStore:
                         raise MemoryNotFoundError(
                             "memory not found for this owner"
                         )
+                    before = _row_to_memory(row)
                     if row["status"] != "archived":
                         conn.execute(
                             "UPDATE memories SET status = 'archived', updated_at = ? "
@@ -1037,7 +1132,10 @@ class MemoryStore:
                             "WHERE memory_id = ? AND owner_id = ?",
                             (memory_id, owner_id),
                         ).fetchone()
-                    return _row_to_memory(row)
+                        after = _row_to_memory(row)
+                        self._enqueue_transition_locked(conn, before, after)
+                        return after
+                    return before
         except MemoryStoreError:
             raise
         except sqlite3.Error as exc:
@@ -1055,12 +1153,28 @@ class MemoryStore:
             with self._lock:
                 self._ensure_ready_locked()
                 with self._write_transaction() as conn:
+                    row = conn.execute(
+                        "SELECT * FROM memories "
+                        "WHERE memory_id = ? AND owner_id = ?",
+                        (memory_id, owner_id),
+                    ).fetchone()
+                    if row is None:
+                        return False
+                    memory = _row_to_memory(row)
                     cursor = conn.execute(
                         "DELETE FROM memories "
                         "WHERE memory_id = ? AND owner_id = ?",
                         (memory_id, owner_id),
                     )
-                    return cursor.rowcount == 1
+                    if cursor.rowcount != 1:
+                        return False
+                    self._enqueue_event_locked(
+                        conn,
+                        memory,
+                        OUTBOX_OPERATION_DELETE,
+                        created_at=_normalize_timestamp(_utc_now(), "updated_at"),
+                    )
+                    return True
         except MemoryStoreError:
             raise
         except sqlite3.Error as exc:

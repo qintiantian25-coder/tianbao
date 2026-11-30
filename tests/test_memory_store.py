@@ -95,7 +95,7 @@ class MemoryStoreTests(unittest.TestCase):
     def test_01b_schema_version_is_rejected_when_too_new(self):
         new_db = Path(self.temp_dir.name) / "future.db"
         with sqlite3.connect(new_db) as conn:
-            conn.execute("PRAGMA user_version = 2")
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
 
         with self.assertRaises(MemorySchemaError):
             MemoryStore(new_db)
