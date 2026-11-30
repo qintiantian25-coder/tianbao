@@ -114,6 +114,17 @@ def calculate_reinforced_half_life(half_life_days, reinforcement_count):
 
 # 记录最近一次强化时间
 def calculate_elapsed_days(start_time, end_time):
-    difference = end_time - start_time
-    return difference.total_seconds() / 86400
+    if check_memory_time(start_time) and check_memory_time(end_time):
+        if end_time >= start_time:
+            difference = end_time - start_time
+            return difference.total_seconds() / 86400
+        else:
+            raise ValueError("end_time must be greater than or equal to start_time")
+    else:
+        raise ValueError("Invalid start_time or end_time")
 
+def check_memory_time(time_value):
+    if isinstance(time_value, datetime):
+        if time_value.utcoffset() is not None:
+            return True
+    return False
