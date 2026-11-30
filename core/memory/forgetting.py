@@ -112,7 +112,7 @@ def calculate_reinforced_half_life(half_life_days, reinforcement_count):
     new_half_life_days = min(180, half_life_days * (1 + 0.5 * reinforcement_count))
     return new_half_life_days
 
-# 记录最近一次强化时间
+# 记录最近一次强化时间距离初始时间的时间差
 def calculate_elapsed_days(start_time, end_time):
     if check_memory_time(start_time) and check_memory_time(end_time):
         if end_time >= start_time:
@@ -123,8 +123,127 @@ def calculate_elapsed_days(start_time, end_time):
     else:
         raise ValueError("Invalid start_time or end_time")
 
+# 检查记忆时间是否合法
 def check_memory_time(time_value):
     if isinstance(time_value, datetime):
         if time_value.utcoffset() is not None:
             return True
     return False
+
+# 计算强化后的记忆强度
+def reinforce_memory_strength(current_strength, importance):
+    if not check_importance(current_strength):
+        raise ValueError("Invalid current_strength")
+    if not check_importance(importance):
+        raise ValueError("Invalid importance")
+    if current_strength > importance:
+        raise ValueError("current_strength cannot exceed importance")
+    else:
+        new_strength = min(1.0, current_strength + 0.3 * (importance - current_strength))
+    return new_strength
+
+# 强化后的记忆继续遗忘
+def calculate_strength_since_reinforcement(
+    strength_at_last_reinforcement,
+    last_reinforced_at,
+    current_time,
+    half_life_days
+):
+    if not check_importance(strength_at_last_reinforcement):
+        raise ValueError("Invalid strength_at_last_reinforcement")
+    if not check_memory_time(last_reinforced_at):
+        raise ValueError("Invalid last_reinforced_at")
+    if not check_memory_time(current_time):
+        raise ValueError("Invalid current_time")
+    if current_time < last_reinforced_at:
+        raise ValueError("current_time must be greater than or equal to last_reinforced_at")
+    if not check_half_life_days(half_life_days):
+        raise ValueError("Invalid half_life_days")
+
+    elapsed_days = calculate_elapsed_days(last_reinforced_at, current_time)
+    return calculate_memory_strength(strength_at_last_reinforcement, elapsed_days, half_life_days)
+
+# 读取强化时间
+def get_last_reinforced_time(memory):
+    time_text = memory.get("last_reinforced_at")
+    result = datetime.fromisoformat(time_text)
+    return result
+
+# 读取半衰期
+def get_memory_half_life(memory):
+    memory_tier = decide_memory_tier(memory["importance"], confirmed_core=memory.get("confirmed_core", False))
+    half_life_days = get_half_life_by_tier(memory_tier)
+    reinforcement_count = memory.get("reinforcement_count", 0)
+    if half_life_days is not None:
+        half_life_days = calculate_reinforced_half_life(half_life_days, reinforcement_count)
+    return half_life_days
+
+# 读取记忆当前强度
+def get_memory_current_strength(memory, current_time):
+    importance = memory["importance"]
+    half_life_days = get_memory_half_life(memory)
+    if half_life_days is None:
+        return importance  # 长期记忆和核心记忆不衰减
+    else:
+        last_reinforced_at = get_last_reinforced_time(memory)
+        return calculate_strength_since_reinforcement(
+            memory["strength_at_last_reinforcement"],
+            last_reinforced_at,
+            current_time,
+            half_life_days
+        )
+
+# 增加强化计数
+def increase_reinforcement_count(memory):
+    new_memory = memory.copy()
+    new_memory["reinforcement_count"] = new_memory.get("reinforcement_count", 0)
+    if not type(new_memory["reinforcement_count"]) == int:
+        raise ValueError("Invalid reinforcement_count in memory")
+    if new_memory["reinforcement_count"] < 0:
+        raise ValueError("reinforcement_count cannot be negative")
+    new_memory["reinforcement_count"] += 1
+    return new_memory
+
+# 更新强化后的记忆强度
+def update_memory_strength(memory, current_strength):
+    new_memory = memory.copy()
+    if not check_importance(current_strength):
+        raise ValueError("Invalid current_strength")
+    new_memory["strength_at_last_reinforcement"] = reinforce_memory_strength(current_strength, new_memory["importance"])
+    return new_memory
+
+memory = {
+    "importance": 0.7,
+    "reinforcement_count": 1,
+    "strength_at_last_reinforcement": 0.35
+}
+
+new_memory = update_memory_strength(memory, 0.35)
+
+print(memory["strength_at_last_reinforcement"])
+print(new_memory["strength_at_last_reinforcement"])
+
+# 更新最近强化时间
+def update_memory_reinforcement_time(memory, reinforcement_time):
+    new_memory = memory.copy()
+    if not check_memory_time(reinforcement_time):
+        raise ValueError("Invalid reinforcement_time")
+    # 把 Python 中的 datetime 时间对象转换为符合 ISO 8601 格式的字符串
+    new_memory["last_reinforced_at"] = reinforcement_time.isoformat()
+    return new_memory
+
+memory = {
+    "importance": 0.7,
+    "last_reinforced_at": "2026-11-01T00:00:00+00:00"
+}
+
+reinforcement_time = datetime(
+    2026, 11, 16, tzinfo=timezone.utc
+)
+
+new_memory = update_memory_reinforcement_time(
+    memory, reinforcement_time
+)
+
+print(memory["last_reinforced_at"])
+print(new_memory["last_reinforced_at"])
