@@ -380,6 +380,8 @@ class MemoryStore:
         self.db_path = resolve_database_path(db_path)
         self.timeout = timeout_value
         self._lock = threading.RLock()
+        # self.conn 存储当前对象的数据库连接
+        # sqlite3.connect(db_path) 打开指定的 SQLite 数据库连接
         self._conn: Optional[sqlite3.Connection] = None
         self._schema_ready = False
 
