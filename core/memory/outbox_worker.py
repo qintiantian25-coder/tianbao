@@ -489,8 +489,15 @@ class VectorOutboxWorker:
                     lease_expires_at = ?
                 WHERE memory_id = ?
                   AND holder_token = ?
+                  AND lease_expires_at > ?
                 """,
-                (now_text, lease_until, lock.memory_id, lock.holder_token),
+                (
+                    now_text,
+                    lease_until,
+                    lock.memory_id,
+                    lock.holder_token,
+                    now_text,
+                ),
             )
             if lock_cursor.rowcount != 1:
                 return False
@@ -503,12 +510,14 @@ class VectorOutboxWorker:
                   AND status = 'processing'
                   AND claimed_by = ?
                   AND claim_token = ?
+                  AND lease_expires_at > ?
                 """,
                 (
                     lease_until,
                     lock.event_id,
                     self.worker_id,
                     lock.claim_token,
+                    now_text,
                 ),
             )
             return claim_cursor.rowcount == 1
@@ -739,14 +748,26 @@ class VectorOutboxWorker:
                     lease_expires_at = NULL
                 WHERE event_id = ?
                   AND status = 'processing'
+                  AND claimed_by = ?
                   AND claim_token = ?
+                  AND lease_expires_at > ?
                 """,
-                (now_text, now_text, event.event_id, event.claim_token),
+                (
+                    now_text,
+                    now_text,
+                    event.event_id,
+                    self.worker_id,
+                    event.claim_token,
+                    now_text,
+                ),
             )
-            # Record what the external index now contains even if the event
-            # claim was lost at the last moment.
+            if cursor.rowcount != 1:
+                # The worker no longer owns valid execution rights.  In
+                # particular, never publish a sync_state success marker for
+                # an event this worker failed to confirm.
+                return False
             self._write_sync_state(conn, event, plan, now_text)
-            return cursor.rowcount == 1
+            return True
 
     def _retry_delay_seconds(self, attempts: int) -> float:
         exponent = max(0, attempts - 1)
@@ -782,9 +803,19 @@ class VectorOutboxWorker:
                         lease_expires_at = NULL
                     WHERE event_id = ?
                       AND status = 'processing'
+                      AND claimed_by = ?
                       AND claim_token = ?
+                      AND lease_expires_at > ?
                     """,
-                    (now_text, now_text, error_text, event.event_id, event.claim_token),
+                    (
+                        now_text,
+                        now_text,
+                        error_text,
+                        event.event_id,
+                        self.worker_id,
+                        event.claim_token,
+                        now_text,
+                    ),
                 )
                 return "failed" if cursor.rowcount == 1 else "lease_lost"
 
@@ -807,9 +838,18 @@ class VectorOutboxWorker:
                     lease_expires_at = NULL
                 WHERE event_id = ?
                   AND status = 'processing'
+                  AND claimed_by = ?
                   AND claim_token = ?
+                  AND lease_expires_at > ?
                 """,
-                (retry_at, error_text, event.event_id, event.claim_token),
+                (
+                    retry_at,
+                    error_text,
+                    event.event_id,
+                    self.worker_id,
+                    event.claim_token,
+                    now_text,
+                ),
             )
             return "retried" if cursor.rowcount == 1 else "lease_lost"
 

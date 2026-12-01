@@ -1,0 +1,8 @@
+# Dedicated vector-memory environment (not the Flask runtime).
+# Install a torch build appropriate for the host first (CPU or CUDA), then:
+#   pip install -r deploy/memory/requirements-vector.txt
+qdrant-client==1.20.0
+transformers==4.51.3
+safetensors==0.8.0
+accelerate==1.12.0
+numpy>=1.26,<3

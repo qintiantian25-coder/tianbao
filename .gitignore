@@ -11,3 +11,7 @@ data/memory/*.db-wal
 data/memory/*.db-shm
 data/memory/*.sqlite
 data/memory/*.sqlite3
+data/memory/qdrant_local/
+deploy/memory/qdrant_storage/
+deploy/memory/.env
+.venv*/

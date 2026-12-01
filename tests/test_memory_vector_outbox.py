@@ -31,7 +31,6 @@ from core.memory.vector_outbox import (
     OUTBOX_STATUS_PROCESSING,
     SYNC_STATE_ABSENT,
     SYNC_STATE_PRESENT,
-    OutboxEvent,
     PermanentSyncError,
     RetryableSyncError,
     VectorPointMissingError,
@@ -1767,6 +1766,84 @@ class MemoryVectorOutboxTests(unittest.TestCase):
         )
         self.assertTrue(self.worker._release_memory_lock(lock))
         self.assertIsNone(self.fetch_memory_lock(memory["memory_id"]))
+
+
+    # 30. P0: completion must not publish sync state without valid claim rights
+    def test_30_mark_completed_rejects_claim_token_mismatch(self):
+        memory = self.add_memory(content="P0 claim token")
+        event = self.worker.claim_batch(limit=1)[0]
+        plan = self.worker._plan_sync(
+            event,
+            self.store.get_memory(memory["memory_id"], self.owner_id),
+        )
+
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE memory_vector_outbox SET claim_token = 'stolen' "
+                "WHERE event_id = ?",
+                (event.event_id,),
+            )
+
+        self.assertFalse(self.worker._mark_completed(event, plan))
+        self.assertIsNone(self.fetch_sync_state(memory["memory_id"]))
+        current = self.fetch_one_event(event.event_id)
+        self.assertEqual(current["status"], OUTBOX_STATUS_PROCESSING)
+        self.assertNotEqual(current["claim_token"], event.claim_token)
+
+    def test_30b_mark_completed_rejects_claimed_by_mismatch(self):
+        memory = self.add_memory(content="P0 claimed_by")
+        event = self.worker.claim_batch(limit=1)[0]
+        plan = self.worker._plan_sync(
+            event,
+            self.store.get_memory(memory["memory_id"], self.owner_id),
+        )
+
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE memory_vector_outbox SET claimed_by = 'other-worker' "
+                "WHERE event_id = ?",
+                (event.event_id,),
+            )
+
+        self.assertFalse(self.worker._mark_completed(event, plan))
+        self.assertIsNone(self.fetch_sync_state(memory["memory_id"]))
+
+    def test_30c_mark_completed_rejects_expired_lease(self):
+        memory = self.add_memory(content="P0 expired lease")
+        event = self.worker.claim_batch(limit=1)[0]
+        plan = self.worker._plan_sync(
+            event,
+            self.store.get_memory(memory["memory_id"], self.owner_id),
+        )
+
+        self.clock.advance(61)
+
+        self.assertFalse(self.worker._mark_completed(event, plan))
+        self.assertIsNone(self.fetch_sync_state(memory["memory_id"]))
+        self.assertEqual(
+            self.fetch_one_event(event.event_id)["status"],
+            OUTBOX_STATUS_PROCESSING,
+        )
+
+    def test_30d_expired_lease_cannot_be_revived_by_heartbeat(self):
+        memory = self.add_memory(content="P0 heartbeat revival")
+        event = self.worker.claim_batch(limit=1)[0]
+        lock = self.worker._try_acquire_memory_lock(event)
+        self.assertIsNotNone(lock)
+
+        self.clock.advance(61)
+        self.assertFalse(self.worker._renew_lock_and_claim(lock))
+
+        expired_lock = self.fetch_memory_lock(memory["memory_id"])
+        expired_event = self.fetch_one_event(event.event_id)
+        self.assertLessEqual(
+            expired_lock["lease_expires_at"],
+            format_utc_datetime(self.clock.value),
+        )
+        self.assertLessEqual(
+            expired_event["lease_expires_at"],
+            format_utc_datetime(self.clock.value),
+        )
 
 
 if __name__ == "__main__":
