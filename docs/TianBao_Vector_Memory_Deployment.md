@@ -22,6 +22,7 @@ Qwen3-Embedding 生成向量、同步到 Qdrant，并能按中文问题执行安
 - Qdrant：
   - 服务器**没有安装 Docker**，因此当前使用 **Qdrant Local 模式**
   - 未监听 6333/6334
+  - 真实 HTTP Qdrant 尚未启动/验证
   - `deploy/memory/docker-compose.yml` 已准备，供未来有 Docker 的主机使用
 - 现有 8025 MiniCPM 与 8030 TTS 未被修改或重启
 - 本次真实模型验证使用 CPU；GPU 未占用
@@ -148,10 +149,34 @@ export TIANBAO_EMBEDDING_LOCAL_ONLY=1
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
+| `TIANBAO_QDRANT_MODE` | `auto` | `auto/local/http` |
 | `TIANBAO_QDRANT_LOCAL_PATH` | `data/memory/qdrant_local` | Local 模式路径 |
-| `TIANBAO_QDRANT_URL` | 空 | 非空时使用远程 Qdrant |
+| `TIANBAO_QDRANT_URL` | 空 | 远程 Qdrant HTTP URL |
 | `TIANBAO_QDRANT_API_KEY` | 空 | 远程鉴权；不要提交 |
 | `TIANBAO_QDRANT_COLLECTION` | `tianbao_memories` | collection 名称 |
+
+Qdrant 模式优先级由 `VectorMemoryConfig` 统一决定：
+
+- `TIANBAO_QDRANT_MODE=http`：必须提供 URL。
+- `TIANBAO_QDRANT_MODE=local`：使用 Local 路径，即使环境里残留 URL。
+- `auto`：有 URL 时使用 HTTP，否则使用 Local。
+- 显式 HTTP URL 在 auto 模式下优先于残留的 Local 路径。
+- API Key 不会出现在配置摘要、日志或 repr 中；URL 中的用户名/密码/query 会被脱敏。
+
+### 5.4 Worker
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `TIANBAO_OUTBOX_BATCH_SIZE` | `20` | 每批领取事件数 |
+| `TIANBAO_OUTBOX_LEASE_SECONDS` | `60` | 锁/事件租约 |
+| `TIANBAO_OUTBOX_HEARTBEAT_SECONDS` | `20` | 心跳间隔，必须小于 lease |
+| `TIANBAO_OUTBOX_LOCK_RETRY_SECONDS` | `0.5` | 同一记忆锁忙时的重试延迟 |
+| `TIANBAO_OUTBOX_MAX_ATTEMPTS` | `5` | 最大尝试次数 |
+| `TIANBAO_OUTBOX_RETRY_BASE_SECONDS` | `2` | 指数退避基数 |
+| `TIANBAO_OUTBOX_RETRY_MAX_SECONDS` | `300` | 退避上限 |
+| `TIANBAO_VECTOR_POLL_SECONDS` | `1` | 无事件时的轮询间隔 |
+
+Worker CLI 的显式参数会覆盖环境变量；两者最终都经过同一份配置校验。
 
 注意：Qdrant Local 使用本地文件锁，同一路径通常只能由一个进程打开。不要把
 Worker 和另一个 Local 查询进程同时指向同一个本地路径；需要并发服务时使用
@@ -208,6 +233,37 @@ unset TIANBAO_QDRANT_LOCAL_PATH
 
 当前服务器没有 Docker，因此没有执行上述启动命令。
 
+### 6.3 无 Docker 时的服务化选择
+
+1. **推荐**：在目标主机安装 Docker/Compose，运行上面的固定版本容器。
+2. **不修改系统**：可以把 Qdrant 源码仓库提供的官方 standalone 二进制解压到
+   用户目录，再以 loopback + 独立数据目录运行。该方式不经过本次未授权的系统
+   安装，但需要单独确认下载来源和执行权限。
+3. 也可以连接另一台机器上的 Qdrant HTTP 服务。
+
+当前环境 **没有实际运行 HTTP Qdrant**；HTTP 模式代码和门控测试已加入，但不能
+把 Qdrant Local 测试冒充为远程 HTTP 集成测试。
+
+### 6.4 预检
+
+在启动 Worker 前运行只读预检：
+
+```bash
+/home/student_server/.venvs/tianbao-memory/bin/python \
+  scripts/memory_vector_preflight.py
+```
+
+它会检查：
+
+- qdrant-client / torch / transformers 是否在当前解释器可用；
+- 模型目录是否存在；
+- SQLite 是否存在、schema 是否匹配、outbox 是否有 failed；
+- Qdrant 模式：
+  - HTTP：真实调用服务 `get_collections`，检查 collection 和 point 数；
+  - Local：只检查可创建/可写路径，不打开文件锁，避免影响正在运行的 Worker。
+
+预检不会迁移数据库、创建 collection、加载模型或写入记忆。
+
 ## 7. 写入第一条记忆并同步
 
 示例：
@@ -238,11 +294,18 @@ export TIANBAO_MEMORY_DB=/home/student_server/Qtt/tianbao/data/memory/tianbao_me
 export TIANBAO_EMBEDDING_MODEL=/home/student_server/models/Qwen3-Embedding-0.6B
 export TIANBAO_EMBEDDING_DEVICE=cpu
 export TIANBAO_EMBEDDING_LOCAL_ONLY=1
+export TIANBAO_QDRANT_MODE=local
 export TIANBAO_QDRANT_LOCAL_PATH=/home/student_server/Qtt/tianbao/data/memory/qdrant_local
+
+/home/student_server/.venvs/tianbao-memory/bin/python \
+  scripts/memory_vector_preflight.py
 
 /home/student_server/.venvs/tianbao-memory/bin/python \
   scripts/memory_vector_worker.py --once
 ```
+
+Worker 启动时会打印脱敏后的配置摘要、Embedding 信息、Qdrant health 和每批事件
+计数；不会打印记忆正文。
 
 常驻运行：
 
@@ -385,7 +448,8 @@ python -m unittest \
   tests.test_memory_vector_outbox \
   tests.test_memory_embedding \
   tests.test_memory_retriever \
-  tests.test_memory_hybrid_retriever -v
+  tests.test_memory_hybrid_retriever \
+  tests.test_memory_vector_runtime -v
 ```
 
 Qdrant Local + E2E：
@@ -407,6 +471,17 @@ TIANBAO_EMBEDDING_LOCAL_ONLY=1 \
   tests.test_memory_embedding.RealQwen3EmbeddingTests \
   tests.test_memory_e2e.RealQwenQdrantE2ETests -v
 ```
+
+真实 HTTP Qdrant（需要先启动独立 Qdrant 服务）：
+
+```bash
+TIANBAO_TEST_QDRANT_URL=http://127.0.0.1:6333 \
+/home/student_server/.venvs/tianbao-memory/bin/python -m unittest \
+  tests.test_memory_qdrant_adapter.QdrantHTTPAdapterTests -v
+```
+
+当前服务器没有 Docker，也没有实际启动 HTTP Qdrant，因此该命令在本次环境中
+未执行；对应的测试类会在没有 URL 时明确 skip。
 
 所有真实测试使用临时数据库和独立测试 collection。
 
@@ -553,8 +628,10 @@ LIMIT 20;
 ## 17. 当前未完成
 
 - 本机没有 Docker，未实际启动远程 Qdrant 服务。
+- HTTP Qdrant 的 Adapter/配置/预检/门控测试已实现，但真实 HTTP 集成未执行。
 - 未使用 GPU 运行 Embedding（CPU 已验证）。
 - 未实现 Reranker。
 - 未实现持久化 FTS 索引、中文分词、记忆相关性训练。
 - 未实现自动记忆提取、夜间整理、与 MiniCPM 对话服务的正式接入。
 - Qdrant Local 不是多进程服务；并发生产建议 Docker/远程 Qdrant + 单一 Worker。
+- 尚未实现常驻进程管理（systemd/supervisor）和自动对账调度。

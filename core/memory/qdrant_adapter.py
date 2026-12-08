@@ -216,14 +216,16 @@ class QdrantVectorIndexAdapter:
         )
         local_path = os.environ.get("TIANBAO_QDRANT_LOCAL_PATH")
         url = os.environ.get("TIANBAO_QDRANT_URL")
-        if local_path:
-            return cls.from_local(
-                local_path,
-                embedding_service,
-                collection,
-                **overrides,
-            )
-        if url:
+        mode = os.environ.get("TIANBAO_QDRANT_MODE", "auto").strip().lower()
+        if mode not in {"auto", "local", "http"}:
+            raise ValueError("TIANBAO_QDRANT_MODE must be auto, local or http")
+
+        use_http = mode == "http" or (
+            mode == "auto" and bool(url)
+        )
+        if use_http:
+            if not url:
+                raise ValueError("TIANBAO_QDRANT_URL is required for http mode")
             return cls.from_url(
                 url,
                 embedding_service,
@@ -232,7 +234,7 @@ class QdrantVectorIndexAdapter:
                 **overrides,
             )
         return cls.from_local(
-            DEFAULT_LOCAL_PATH,
+            local_path or DEFAULT_LOCAL_PATH,
             embedding_service,
             collection,
             **overrides,

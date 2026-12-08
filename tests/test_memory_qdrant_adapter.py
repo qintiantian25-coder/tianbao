@@ -1,6 +1,9 @@
+import os
 import sys
 import tempfile
 import unittest
+import uuid
+from unittest.mock import patch
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,6 +21,8 @@ try:
     HAS_QDRANT = True
 except Exception:
     HAS_QDRANT = False
+
+HTTP_QDRANT_URL = os.environ.get("TIANBAO_TEST_QDRANT_URL", "").strip()
 
 
 def make_memory(
@@ -47,6 +52,41 @@ def make_memory(
         "source_message_id": f"test_{memory_id}",
         "content_version": content_version,
     }
+
+
+class QdrantAdapterConfigTests(unittest.TestCase):
+    def test_from_env_http_url_wins_over_local_path(self):
+        embedding = KeywordEmbeddingService()
+        env = {
+            "TIANBAO_QDRANT_URL": "http://127.0.0.1:6333",
+            "TIANBAO_QDRANT_LOCAL_PATH": "/tmp/leftover-qdrant",
+        }
+        with patch.dict(os.environ, env, clear=False), patch.object(
+            QdrantVectorIndexAdapter, "from_url", return_value="http"
+        ) as from_url, patch.object(
+            QdrantVectorIndexAdapter, "from_local", return_value="local"
+        ) as from_local:
+            result = QdrantVectorIndexAdapter.from_env(embedding)
+        self.assertEqual(result, "http")
+        self.assertTrue(from_url.called)
+        self.assertFalse(from_local.called)
+
+    def test_from_env_explicit_local_mode_ignores_url(self):
+        embedding = KeywordEmbeddingService()
+        env = {
+            "TIANBAO_QDRANT_MODE": "local",
+            "TIANBAO_QDRANT_URL": "http://127.0.0.1:6333",
+            "TIANBAO_QDRANT_LOCAL_PATH": "/tmp/explicit-local",
+        }
+        with patch.dict(os.environ, env, clear=False), patch.object(
+            QdrantVectorIndexAdapter, "from_url", return_value="http"
+        ) as from_url, patch.object(
+            QdrantVectorIndexAdapter, "from_local", return_value="local"
+        ) as from_local:
+            result = QdrantVectorIndexAdapter.from_env(embedding)
+        self.assertEqual(result, "local")
+        self.assertFalse(from_url.called)
+        self.assertTrue(from_local.called)
 
 
 @unittest.skipUnless(HAS_QDRANT, "qdrant-client not installed in this interpreter")
@@ -202,6 +242,77 @@ class QdrantVectorIndexAdapterTests(unittest.TestCase):
 
         record = self.record(memory["memory_id"])
         self.assertEqual(record.payload["owner_id"], "zaizai")
+
+
+@unittest.skipUnless(
+    HAS_QDRANT and HTTP_QDRANT_URL,
+    "set TIANBAO_TEST_QDRANT_URL to a real Qdrant HTTP server",
+)
+class QdrantHTTPAdapterTests(unittest.TestCase):
+    """Real HTTP transport test; skipped unless a server is provided."""
+
+    def setUp(self):
+        self.embedding = KeywordEmbeddingService()
+        self.collection = f"tianbao_http_test_{uuid.uuid4().hex[:10]}"
+        self.adapter = QdrantVectorIndexAdapter.from_url(
+            HTTP_QDRANT_URL,
+            self.embedding,
+            collection_name=self.collection,
+            api_key=os.environ.get("TIANBAO_TEST_QDRANT_API_KEY"),
+        )
+
+        def cleanup():
+            try:
+                self.adapter.client.delete_collection(self.collection)
+            except Exception:
+                pass
+            self.adapter.close()
+
+        self.addCleanup(cleanup)
+
+    def test_http_roundtrip_owner_filter_and_delete(self):
+        cake = make_memory(memory_id=1, content="仔仔喜欢吃草莓蛋糕")
+        milk = make_memory(
+            memory_id=2,
+            owner_id="zhuzhu",
+            content="猪猪喜欢喝热牛奶",
+        )
+        self.adapter.upsert(cake)
+        self.adapter.upsert(milk)
+        self.assertEqual(self.adapter.count(), 2)
+
+        query = self.embedding.embed_query("仔仔喜欢什么甜点？")
+        hits = self.adapter.search(
+            query,
+            owner_id="zaizai",
+            allowed_statuses=("active",),
+            allowed_scopes=("private", "shared"),
+            limit=5,
+        )
+        self.assertEqual({hit["memory_id"] for hit in hits}, {1})
+        self.assertEqual(hits[0]["payload"]["owner_id"], "zaizai")
+        self.assertNotIn("content", hits[0]["payload"])
+
+        cake["status"] = "archived"
+        self.adapter.update_payload(cake)
+        hits = self.adapter.search(
+            query,
+            owner_id="zaizai",
+            allowed_statuses=("active",),
+            allowed_scopes=("private", "shared"),
+            limit=5,
+        )
+        self.assertEqual(hits, [])
+
+        self.adapter.delete(cake["memory_id"])
+        self.adapter.delete(cake["memory_id"])
+        self.assertEqual(self.adapter.count(), 1)
+
+    def test_http_health(self):
+        health = self.adapter.health()
+        self.assertEqual(health["collection"], self.collection)
+        self.assertEqual(health["vector_size"], 16)
+        self.assertEqual(health["points_count"], 0)
 
 
 if __name__ == "__main__":
