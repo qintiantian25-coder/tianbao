@@ -21,6 +21,38 @@ from core.companion_session import CompanionSession
 from core.response_guard import process_model_reply
 from core.state_store import StateStore
 
+# 主流程路由契约: 防止 app_web.py 被局部或整文件覆盖后，前端调用静默变成 404.
+MAIN_ROUTE_METHODS = {
+    "/": {"GET"},
+    "/api/state": {"GET"},
+    "/api/touch": {"POST"},
+    "/api/sad_event": {"POST"},
+    "/api/companion/request": {"GET"},
+    "/api/companion/session": {"GET"},
+    "/api/companion/feedback": {"GET"},
+    "/api/companion/expression": {"GET"},
+    "/api/companion/chat": {"POST"},
+    "/api/charge": {"POST"},
+    "/api/autonomy/events": {"GET"},
+    "/api/debug/autonomy": {"GET", "POST"},
+    "/api/debug/state/preset": {"POST"},
+    "/api/debug/autonomy/reset": {"POST"},
+    "/api/debug/companion/compare": {"POST"},
+}
+_actual_routes = {
+    rule.rule: set(rule.methods or ())
+    for rule in app_web.app.url_map.iter_rules()
+}
+_missing_routes = sorted(
+    route for route in MAIN_ROUTE_METHODS if route not in _actual_routes
+)
+assert not _missing_routes, f"missing main Flask routes: {_missing_routes}"
+for _route, _methods in MAIN_ROUTE_METHODS.items():
+    assert _methods <= _actual_routes[_route], (
+        f"wrong methods for {_route}: expected {_methods}, "
+        f"got {_actual_routes[_route]}"
+    )
+
 # 导入 Flask 应用不应自动启动后台线程，后台循环应指向共享决策入口.
 assert app_web.autonomy_loop.running is False
 assert app_web.autonomy_loop.run_once is app_web._run_autonomy_background
